@@ -5,6 +5,7 @@ import errno
 import os
 import stat
 import sys
+import tempfile
 from pathlib import Path
 
 # Characters that can move the cursor, add lines, or reorder terminal text.
@@ -48,14 +49,23 @@ def is_unsafe_directory_reparse_point(info):
     return not tag or bool(tag & 0x20000000)
 
 
+def resolve_root(root):
+    """Resolve an explicitly selected scan directory, with clean path errors."""
+    try:
+        root = Path(root).expanduser().resolve()
+        if root.is_dir():
+            return root
+    except (OSError, RuntimeError, ValueError) as error:
+        raise NotADirectoryError(errno.ENOTDIR, str(error), str(root)) from error
+    raise NotADirectoryError(errno.ENOTDIR, "Not a directory", str(root))
+
+
 def analyze_folder(root):
     """Return recursive size/file counts, scan errors, and skipped-entry count.
 
-    Raise NotADirectoryError if root is missing or is not a directory.
+    Raise NotADirectoryError if root is missing, invalid, or is not a directory.
     """
-    root = Path(root).resolve()
-    if not root.is_dir():
-        raise NotADirectoryError(errno.ENOTDIR, "Not a directory", str(root))
+    root = resolve_root(root)
     results = {root: [0, 0]}
     pending = [root]
     errors = []
@@ -131,34 +141,92 @@ def display_results(root, results, show_all=False):
     return rows
 
 
+def validate_csv_path(filename, force=False):
+    """Return a destination path without following its final component."""
+    if not filename:
+        raise ValueError("--csv requires a file name")
+    path = Path(filename)
+    if os.name == "nt":
+        # Reject DOS devices, alternate data streams, and ambiguous names.
+        isreserved = getattr(os.path, "isreserved", None)
+        reserved = (isreserved(path.name) if isreserved else
+                    path.is_reserved() or ":" in path.name or
+                    path.name.endswith((".", " ")))
+        if reserved:
+            raise ValueError(f"{filename} is a reserved or unsafe file name")
+    if not path.parent.is_dir():
+        raise ValueError(f"Directory does not exist: {path.parent}")
+    # Resolve the parent, not the output entry itself.
+    path = path.parent.resolve() / path.name
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return path
+    if stat.S_ISLNK(info.st_mode) or (
+        getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+    ):
+        raise ValueError(f"{filename} is a symbolic link or reparse point, not a safe CSV destination")
+    if stat.S_ISDIR(info.st_mode):
+        raise ValueError(f"{filename} is a directory, not a file name")
+    if not stat.S_ISREG(info.st_mode):
+        raise ValueError(f"{filename} is not a regular file")
+    if not force:
+        raise FileExistsError(f"{filename} already exists")
+    return path
+
+
 def export_csv(filename, root, results, rows, force=False):
-    """Write report rows followed by recursive root totals."""
-    mode = "w" if force else "x"
-    with open(filename, mode, newline="", encoding="utf-8-sig",
-              errors="backslashreplace") as file:
-        writer = csv.writer(file)
-        writer.writerow(["Folder", "Size in Bytes", "Readable Size", "Total Files"])
-        for folder, size, count in rows:
-            relative = report_label(folder, root)
-            # Prevent spreadsheet formulas in user-controlled filenames.
-            if relative.startswith(("=", "+", "-", "@", "\t", "\r", "\n")):
-                relative = "'" + relative
-            writer.writerow([relative, size, format_size(size), count])
-        size, count = results[root]
-        writer.writerow(["TOTAL", size, format_size(size), count])
+    """Publish a complete CSV without opening or truncating its destination."""
+    path = validate_csv_path(filename, force)
+    temporary = None
+    try:
+        # Stage in the same directory so publishing cannot cross filesystems.
+        with tempfile.NamedTemporaryFile(
+            mode="w", dir=path.parent, prefix=".folder-analyzer-",
+            suffix=".tmp", delete=False, newline="", encoding="utf-8-sig",
+            errors="backslashreplace",
+        ) as file:
+            temporary = Path(file.name)
+            writer = csv.writer(file)
+            writer.writerow(["Folder", "Size in Bytes", "Readable Size", "Total Files"])
+            for folder, size, count in rows:
+                relative = report_label(folder, root)
+                # Prevent spreadsheet formulas in user-controlled filenames.
+                if relative.startswith(("=", "+", "-", "@", "\t", "\r", "\n")):
+                    relative = "'" + relative
+                writer.writerow([relative, size, format_size(size), count])
+            size, count = results[root]
+            writer.writerow(["TOTAL", size, format_size(size), count])
+            file.flush()
+            os.fsync(file.fileno())
+
+        # Check again in case the destination changed while writing.
+        validate_csv_path(path, force)
+        if force:
+            # Replace the directory entry, never write through a link.
+            os.replace(temporary, path)
+            temporary = None
+        elif os.name == "nt":
+            # Windows rename fails if the destination already exists.
+            os.rename(temporary, path)
+            temporary = None
+        else:
+            # POSIX rename would overwrite. An exclusive hard-link creation
+            # publishes atomically and refuses a concurrently created target.
+            os.link(temporary, path)
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
 
 
 def csv_path_problem(filename, force=False):
     """Return why a CSV path cannot be used, or None if it looks usable."""
-    if not filename:
-        return "--csv requires a file name"
-    path = Path(filename)
-    if path.is_dir():
-        return f"{filename} is a directory, not a file name"
-    if not path.parent.is_dir():
-        return f"Directory does not exist: {path.parent}"
-    if not force and os.path.lexists(path):
-        return f"{filename} already exists. Use --force to overwrite."
+    try:
+        validate_csv_path(filename, force)
+    except FileExistsError as error:
+        return f"{error}. Use --force to overwrite."
+    except (OSError, RuntimeError, ValueError) as error:
+        return str(error)
     return None
 
 
@@ -205,16 +273,20 @@ def main():
 
 def run(parser, args):
     """Validate arguments, scan, and report. Return the exit code."""
-    root = Path(args.folder).expanduser().resolve()
-    if not root.is_dir():
-        parser.error(f"Invalid directory: {console_text(root)}")
+    try:
+        root = resolve_root(args.folder)
+    except NotADirectoryError as error:
+        parser.error(f"Invalid directory: {console_text(error)}")
     # Fail before a long scan; export_csv still guards against later creation.
     if args.csv is not None:
         problem = csv_path_problem(args.csv, args.force)
         if problem:
             parser.error(console_text(problem))
     print(f"Analyzing {console_text(root)}...")
-    results, errors, skipped = analyze_folder(root)
+    try:
+        results, errors, skipped = analyze_folder(root)
+    except NotADirectoryError as error:
+        parser.exit(1, f"Scan failed: {console_text(error)}\n")
     rows = display_results(root, results, args.all)
 
     if skipped:
@@ -233,7 +305,7 @@ def run(parser, args):
             export_csv(args.csv, root, results, rows, force=args.force)
         except FileExistsError as error:
             parser.exit(1, f"CSV export failed: {console_text(error)}. Use --force to overwrite.\n")
-        except OSError as error:
+        except (OSError, RuntimeError, ValueError) as error:
             parser.exit(1, f"CSV export failed: {console_text(error)}\n")
         print(f"CSV report saved to: {console_text(args.csv)}")
     return 1 if errors else 0

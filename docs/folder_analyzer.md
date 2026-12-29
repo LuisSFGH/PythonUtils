@@ -17,7 +17,7 @@ folder-analyzer FOLDER [--all] [--csv FILENAME] [--force]
 | `FOLDER` | Directory to analyze |
 | `--all` | Include nested folders, not just the first level |
 | `--csv FILENAME` | Also save the report as a CSV file |
-| `--force` | Allow `--csv` to overwrite an existing file |
+| `--force` | Allow `--csv` to replace an existing regular file |
 | `--help` | Show help |
 
 | Task | Windows | Linux and macOS |
@@ -41,6 +41,24 @@ See [sample_report.csv](../examples/sample_report.csv) for an example report.
 
 Warnings go to stderr, so redirecting the report to a file leaves them on screen.
 
+### CSV file safety
+
+- A CSV destination must be a new path or, with `--force`, an existing regular
+  file. Symbolic links, Windows reparse-point destinations, special files and
+  reserved Windows file names are rejected.
+- Reports are written to a temporary file in the destination directory and
+  published only after the write, flush and file sync succeed. A failed write
+  or publish does not truncate an existing report.
+- `--force` replaces the destination directory entry rather than modifying
+  its contents in place. Other hard links to the old file keep their contents.
+  The replacement is a new file and may have different permissions or metadata.
+- Without `--force`, Windows uses a non-overwriting rename; POSIX uses an
+  exclusive hard-link creation. Filesystems that do not support the required
+  operation fail safely rather than risk overwriting an existing report.
+- Use a trusted destination directory. This is not a security boundary against
+  concurrent changes to parent directories by other processes. An abrupt process
+  termination can leave a temporary `.folder-analyzer-*.tmp` file behind.
+
 ## Python
 
 ```python
@@ -54,7 +72,7 @@ for folder, (size, count) in results.items():
 - `results` maps each folder's `Path` to `[size_in_bytes, file_count]`, including
   everything in its subfolders.
 - `analyze_folder` raises `NotADirectoryError` if the path is missing or is not a
-  directory.
+  directory or cannot be resolved.
 - `errors` lists the items that could not be read.
 - `skipped` is the number of links that were not followed.
 
