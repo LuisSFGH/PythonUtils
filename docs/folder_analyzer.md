@@ -1,0 +1,74 @@
+# Folder Analyzer
+
+Reports folder sizes, file counts and disk space distribution. See the
+[installation guide](../README.md#install-and-run) for Windows, Linux and macOS.
+
+## Command line
+
+The commands below assume the virtual environment is active. Quote any path
+that contains spaces.
+
+```text
+folder-analyzer FOLDER [--all] [--csv FILENAME] [--force]
+```
+
+| Option | What it does |
+|---|---|
+| `FOLDER` | Directory to analyze |
+| `--all` | Include nested folders, not just the first level |
+| `--csv FILENAME` | Also save the report as a CSV file |
+| `--force` | Allow `--csv` to overwrite an existing file |
+| `--help` | Show help |
+
+| Task | Windows | Linux and macOS |
+|---|---|---|
+| Analyze a folder | `folder-analyzer "C:\Documents"` | `folder-analyzer ~/Documents` |
+| Include nested folders | `folder-analyzer "C:\Documents" --all` | `folder-analyzer ~/Documents --all` |
+| Save a CSV | `folder-analyzer "C:\Documents" --csv report.csv` | `folder-analyzer ~/Documents --csv report.csv` |
+| Replace a CSV | `folder-analyzer "C:\Documents" --csv report.csv --force` | `folder-analyzer ~/Documents --csv report.csv --force` |
+
+You can also run it as a module: `python -m pythonutils.folder_analyzer FOLDER`.
+
+See [sample_report.csv](../examples/sample_report.csv) for an example report.
+
+### Exit codes
+
+| Code | Meaning |
+|---|---|
+| 0 | Completed; skipped links do not change this |
+| 1 | Some items could not be read, or the CSV export failed |
+| 2 | Invalid arguments, including an existing CSV without `--force` |
+
+Warnings go to stderr, so redirecting the report to a file leaves them on screen.
+
+## Python
+
+```python
+from pythonutils.folder_analyzer import analyze_folder, format_size
+
+results, errors, skipped = analyze_folder(".")
+for folder, (size, count) in results.items():
+    print(folder, format_size(size), count)
+```
+
+- `results` maps each folder's `Path` to `[size_in_bytes, file_count]`, including
+  everything in its subfolders.
+- `errors` lists the items that could not be read.
+- `skipped` is the number of links that were not followed.
+
+## Limitations
+
+- Sizes are logical file lengths, not physical disk allocation. Hard-linked
+  files are counted once per directory entry.
+- Symbolic links and directory reparse points that redirect traversal (such as
+  Windows junctions) are skipped and counted in a warning. Missing or zero
+  reparse tags are skipped conservatively.
+- Cloud placeholder folders are not deliberately skipped, but access can still
+  fail.
+- Inaccessible files or directories may cause incomplete statistics.
+- Characters the console or CSV cannot represent are shown as backslash escapes.
+- The default report's rows add up to the total. It includes a
+  `(files in root)` row when the root contains files. Rows overlap with `--all`,
+  so do not add those together.
+- Save the CSV outside the scanned folder if you do not want an existing report
+  included in the totals.

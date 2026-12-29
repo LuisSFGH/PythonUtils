@@ -147,6 +147,9 @@ def main():
     root = Path(args.folder).expanduser().resolve()
     if not root.is_dir():
         parser.error(f"Invalid directory: {root}")
+    # Fail before a long scan; export_csv still guards against later creation.
+    if args.csv and not args.force and os.path.lexists(args.csv):
+        parser.error(f"{args.csv} already exists. Use --force to overwrite.")
     print(f"Analyzing {root}...")
     results, errors, skipped = analyze_folder(root)
     rows = display_results(root, results, args.all)
