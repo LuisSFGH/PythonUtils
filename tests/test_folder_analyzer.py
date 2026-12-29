@@ -12,7 +12,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 from pythonutils.folder_analyzer import (
-    analyze_folder, display_results, export_csv, format_size,
+    analyze_folder, console_text, display_results, export_csv, format_size,
     is_unsafe_directory_reparse_point, main,
 )
 
@@ -48,6 +48,67 @@ class FolderAnalyzerTests(unittest.TestCase):
         self.assertEqual(results, {self.root: [0, 0]})
         self.assertFalse(errors)
         self.assertEqual(skipped, 0)
+
+    def test_invalid_root_raises(self):
+        file = self.root / "file"
+        file.touch()
+        for path in (self.root / "missing", file):
+            with self.subTest(path=path), self.assertRaises(NotADirectoryError):
+                analyze_folder(path)
+
+    def test_console_text(self):
+        for text, expected in [
+            ("a\nb\r\tc", r"a\nb\r\tc"),
+            ("\x1b[31mred", r"\x1b[31mred"),
+            ("\u202egpj", r"\u202egpj"),
+            ("café 日本", "café 日本"),
+        ]:
+            with self.subTest(text=text):
+                self.assertEqual(console_text(text), expected)
+
+    @unittest.skipUnless(os.name == "posix", "Windows forbids control characters")
+    def test_control_characters_do_not_alter_report(self):
+        name = "x\x1b[31m\nTotal size       : 999 B"
+        (self.root / name).mkdir()
+        result = self.run_cli("--csv", self.report)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotIn("\x1b", result.stdout)
+        self.assertIn(r"x\x1b[31m\nTotal size", result.stdout)
+        self.assertNotIn("\nTotal size       : 999 B", result.stdout)
+        # The CSV keeps the real name.
+        self.assertIn(name, [row[0] for row in self.read_csv()])
+
+    def test_invalid_csv_path_fails_before_scan(self):
+        folder = self.root.parent / "folder"
+        folder.mkdir()
+        for args, message in [
+            (["--csv", ""], "requires a file name"),
+            (["--csv", "", "--force"], "requires a file name"),
+            (["--csv", folder], "is a directory"),
+            (["--csv", folder, "--force"], "is a directory"),
+            (["--csv", folder / "missing" / "x.csv"], "Directory does not exist"),
+        ]:
+            with self.subTest(args=args):
+                result = self.run_cli(*args)
+                self.assertEqual(result.returncode, 2)
+                self.assertIn(message, result.stderr)
+                self.assertNotIn("Analyzing", result.stdout)
+
+    def test_closed_output_pipe(self):
+        for extra, warns in [([], False), (["--csv", str(self.report)], True)]:
+            with self.subTest(extra=extra):
+                process = subprocess.Popen(
+                    [sys.executable, "-m", "pythonutils.folder_analyzer",
+                     str(self.root), *extra],
+                    stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                )
+                process.stdout.close()
+                stderr = process.stderr.read().decode()
+                process.stderr.close()
+                self.assertEqual(process.wait(), 1)
+                self.assertNotIn("Traceback", stderr)
+                self.assertNotIn("Exception ignored", stderr)
+                self.assertEqual("Output closed early" in stderr, warns)
 
     def test_recursive_totals(self):
         self.populate()
@@ -186,11 +247,12 @@ class FolderAnalyzerTests(unittest.TestCase):
         self.assertEqual(exported, {"'" + name for name in names})
 
     def test_scan_warning_before_export_failure(self):
-        missing = self.root.parent / "missing" / "report.csv"
-        args = ["folder-analyzer", str(self.root), "--csv", str(missing)]
+        args = ["folder-analyzer", str(self.root), "--csv", str(self.report)]
         with patch.object(sys, "argv", args), patch(
             "pythonutils.folder_analyzer.analyze_folder",
             return_value=({self.root: [0, 0]}, ["unreadable directory"], 0),
+        ), patch(
+            "pythonutils.folder_analyzer.export_csv", side_effect=OSError("disk full"),
         ), contextlib.redirect_stdout(io.StringIO()) as stdout, \
                 contextlib.redirect_stderr(io.StringIO()) as stderr:
             with self.assertRaises(SystemExit) as exc:

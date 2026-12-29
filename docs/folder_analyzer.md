@@ -36,8 +36,8 @@ See [sample_report.csv](../examples/sample_report.csv) for an example report.
 | Code | Meaning |
 |---|---|
 | 0 | Completed; skipped links do not change this |
-| 1 | Some items could not be read, or the CSV export failed |
-| 2 | Invalid arguments, including an existing CSV without `--force` |
+| 1 | Some items could not be read, the CSV export failed, or the output was closed early (for example, by `head`) |
+| 2 | Invalid arguments, including an unusable CSV path or an existing CSV without `--force` |
 
 Warnings go to stderr, so redirecting the report to a file leaves them on screen.
 
@@ -53,6 +53,8 @@ for folder, (size, count) in results.items():
 
 - `results` maps each folder's `Path` to `[size_in_bytes, file_count]`, including
   everything in its subfolders.
+- `analyze_folder` raises `NotADirectoryError` if the path is missing or is not a
+  directory.
 - `errors` lists the items that could not be read.
 - `skipped` is the number of links that were not followed.
 
@@ -67,6 +69,8 @@ for folder, (size, count) in results.items():
   fail.
 - Inaccessible files or directories may cause incomplete statistics.
 - Characters the console or CSV cannot represent are shown as backslash escapes.
+  Control characters, such as line breaks, are escaped in the console but kept
+  in the CSV.
 - The default report's rows add up to the total. It includes a
   `(files in root)` row when the root contains files. Rows overlap with `--all`,
   so do not add those together.
