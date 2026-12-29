@@ -1,10 +1,26 @@
 """Analyze directory sizes and recursive file counts."""
 import argparse
 import csv
+import errno
 import os
 import stat
 import sys
 from pathlib import Path
+
+# Characters that can move the cursor, add lines, or reorder terminal text.
+_CONTROL_CODES = (
+    *range(0x20), *range(0x7F, 0xA0), 0x2028, 0x2029,
+    *range(0x202A, 0x202F), *range(0x2066, 0x206A),
+)
+_CONSOLE_ESCAPES = {
+    code: chr(code).encode("unicode_escape").decode("ascii")
+    for code in _CONTROL_CODES
+}
+
+
+def console_text(value):
+    """Escape control characters so untrusted names cannot alter the console."""
+    return str(value).translate(_CONSOLE_ESCAPES)
 
 
 def format_size(size):
@@ -33,8 +49,13 @@ def is_unsafe_directory_reparse_point(info):
 
 
 def analyze_folder(root):
-    """Return recursive size/file counts, scan errors, and skipped-entry count."""
+    """Return recursive size/file counts, scan errors, and skipped-entry count.
+
+    Raise NotADirectoryError if root is missing or is not a directory.
+    """
     root = Path(root).resolve()
+    if not root.is_dir():
+        raise NotADirectoryError(errno.ENOTDIR, "Not a directory", str(root))
     results = {root: [0, 0]}
     pending = [root]
     errors = []
@@ -94,12 +115,13 @@ def display_results(root, results, show_all=False):
         rows.append((root, root_size, root_count))
 
     rows.sort(key=lambda row: (-row[1], report_label(row[0], root)))
-    print(f"\nDirectory: {root}")
+    print(f"\nDirectory: {console_text(root)}")
     print("-" * 90)
     print(f"{'SIZE':>15} {'FILES':>12}   FOLDER")
     print("-" * 90)
     for folder, size, count in rows:
-        print(f"{format_size(size):>15} {count:>12,}   {report_label(folder, root)}")
+        label = console_text(report_label(folder, root))
+        print(f"{format_size(size):>15} {count:>12,}   {label}")
     total_size, total_files = results[root]
     print("-" * 90)
     print(f"Total size       : {format_size(total_size)}")
@@ -126,7 +148,22 @@ def export_csv(filename, root, results, rows, force=False):
         writer.writerow(["TOTAL", size, format_size(size), count])
 
 
+def csv_path_problem(filename, force=False):
+    """Return why a CSV path cannot be used, or None if it looks usable."""
+    if not filename:
+        return "--csv requires a file name"
+    path = Path(filename)
+    if path.is_dir():
+        return f"{filename} is a directory, not a file name"
+    if not path.parent.is_dir():
+        return f"Directory does not exist: {path.parent}"
+    if not force and os.path.lexists(path):
+        return f"{filename} already exists. Use --force to overwrite."
+    return None
+
+
 def main():
+    """Run the command-line tool and return its exit code."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("folder", help="Directory to analyze")
     parser.add_argument("--all", action="store_true", help="Show nested folders")
@@ -134,7 +171,7 @@ def main():
     parser.add_argument("--force", action="store_true",
                         help="Allow overwriting an existing CSV report")
     args = parser.parse_args()
-    if args.force and not args.csv:
+    if args.force and args.csv is None:
         parser.error("--force requires --csv")
 
     # Redirected Windows streams or surrogate-escaped Linux filenames may
@@ -144,13 +181,39 @@ def main():
         if reconfigure is not None:
             reconfigure(errors="backslashreplace")
 
+    try:
+        code = run(parser, args)
+        sys.stdout.flush()
+        return code
+    except OSError as error:
+        # Windows can report a closed pipe as EINVAL instead of EPIPE.
+        closed_pipe = isinstance(error, BrokenPipeError) or (
+            os.name == "nt" and error.errno == errno.EINVAL
+        )
+        if not closed_pipe:
+            raise
+        # The reader (such as head) stopped early. Discard remaining output so
+        # Python does not fail again when it flushes stdout at exit.
+        devnull = os.open(os.devnull, os.O_WRONLY)
+        os.dup2(devnull, sys.stdout.fileno())
+        os.close(devnull)
+        if args.csv:
+            print("WARNING: Output closed early. The CSV report may not have been "
+                  "saved.", file=sys.stderr)
+        return 1
+
+
+def run(parser, args):
+    """Validate arguments, scan, and report. Return the exit code."""
     root = Path(args.folder).expanduser().resolve()
     if not root.is_dir():
-        parser.error(f"Invalid directory: {root}")
+        parser.error(f"Invalid directory: {console_text(root)}")
     # Fail before a long scan; export_csv still guards against later creation.
-    if args.csv and not args.force and os.path.lexists(args.csv):
-        parser.error(f"{args.csv} already exists. Use --force to overwrite.")
-    print(f"Analyzing {root}...")
+    if args.csv is not None:
+        problem = csv_path_problem(args.csv, args.force)
+        if problem:
+            parser.error(console_text(problem))
+    print(f"Analyzing {console_text(root)}...")
     results, errors, skipped = analyze_folder(root)
     rows = display_results(root, results, args.all)
 
@@ -161,18 +224,18 @@ def main():
         print(f"WARNING: {len(errors)} scanning errors. Totals may be incomplete.",
               file=sys.stderr)
         for error in errors[:10]:
-            print(f"  {error}", file=sys.stderr)
+            print(f"  {console_text(error)}", file=sys.stderr)
         if len(errors) > 10:
             print(f"  ... {len(errors) - 10} additional errors.", file=sys.stderr)
 
-    if args.csv:
+    if args.csv is not None:
         try:
             export_csv(args.csv, root, results, rows, force=args.force)
         except FileExistsError as error:
-            parser.exit(1, f"CSV export failed: {error}. Use --force to overwrite.\n")
+            parser.exit(1, f"CSV export failed: {console_text(error)}. Use --force to overwrite.\n")
         except OSError as error:
-            parser.exit(1, f"CSV export failed: {error}\n")
-        print(f"CSV report saved to: {args.csv}")
+            parser.exit(1, f"CSV export failed: {console_text(error)}\n")
+        print(f"CSV report saved to: {console_text(args.csv)}")
     return 1 if errors else 0
 
 
