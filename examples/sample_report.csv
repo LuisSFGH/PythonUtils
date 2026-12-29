@@ -1,4 +1,4 @@
-Folder,Size in Bytes,Readable Size,Total Files
-Database Backups,1073741824,1.00 GiB,20
-Documents,5242880,5.00 MiB,50
-TOTAL,1078984704,1.00 GiB,70
+Row Type,Folder,Size in Bytes,Readable Size,Total Files,Scan Status,Scan Errors,Skipped Links,Schema Version
+DIRECTORY,Database Backups,1073741824,1.00 GiB,20,,,,2
+DIRECTORY,Documents,5242880,5.00 MiB,50,,,,2
+SUMMARY,TOTAL,1078984704,1.00 GiB,70,complete,0,0,2

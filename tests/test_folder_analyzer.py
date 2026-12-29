@@ -1,19 +1,21 @@
 import contextlib
 import csv
 import io
+import json
 import os
 import stat
 import subprocess
 import sys
 import tempfile
 import unittest
+from pythonutils import folder_analyzer as module
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
 from pythonutils.folder_analyzer import (
     analyze_folder, console_text, display_results, export_csv, format_size,
-    is_unsafe_directory_reparse_point, main, validate_csv_path,
+    is_unsafe_directory_reparse_point, main, validate_csv_path, export_json,
 )
 
 
@@ -76,7 +78,7 @@ class FolderAnalyzerTests(unittest.TestCase):
         self.assertIn(r"x\x1b[31m\nTotal size", result.stdout)
         self.assertNotIn("\nTotal size       : 999 B", result.stdout)
         # The CSV keeps the real name.
-        self.assertIn(name, [row[0] for row in self.read_csv()])
+        self.assertIn(name, [row[1] for row in self.read_csv()])
 
     def test_invalid_csv_path_fails_before_scan(self):
         folder = self.root.parent / "folder"
@@ -133,8 +135,8 @@ class FolderAnalyzerTests(unittest.TestCase):
         self.assertEqual(sum(row[2] for row in rows), 3)
         export_csv(self.report, self.root, results, rows)
         entries = self.read_csv()
-        self.assertIn(["(files in root)", "3", "3 B", "1"], entries)
-        self.assertEqual(entries[-1], ["TOTAL", "10", "10 B", "3"])
+        self.assertIn(["ROOT_FILES", "(files in root)", "3", "3 B", "1", "", "", "", "2"], entries)
+        self.assertEqual(entries[-1], ["SUMMARY", "TOTAL", "10", "10 B", "3", "complete", "0", "0", "2"])
 
     def test_zero_length_root_file(self):
         (self.root / "empty.txt").touch()
@@ -189,7 +191,7 @@ class FolderAnalyzerTests(unittest.TestCase):
         result = self.run_cli("--csv", self.report, encoding="cp1252")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn(r"\u65e5\u672c", result.stdout)
-        self.assertIn("日本", [row[0] for row in self.read_csv()])
+        self.assertIn("日本", [row[1] for row in self.read_csv()])
 
     @unittest.skipUnless(os.name == "posix", "Requires POSIX byte filenames")
     def test_non_utf8_folder_name(self):
@@ -202,8 +204,184 @@ class FolderAnalyzerTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn(r"bad_\udcff", result.stdout)
         entries = self.read_csv()
-        self.assertIn(r"bad_\udcff", [row[0] for row in entries])
-        self.assertEqual(entries[-1][0], "TOTAL")
+        self.assertIn(r"bad_\udcff", [row[1] for row in entries])
+        self.assertEqual(entries[-1][:2], ["SUMMARY", "TOTAL"])
+
+    def test_directory_replaced_with_link_before_scan(self):
+        outside = self.root.parent / "outside"
+        outside.mkdir()
+        (outside / "outside.txt").write_bytes(b"x" * 4000)
+        child = self.root / "child"
+        child.mkdir()
+        probe = self.root.parent / "probe"
+        try:
+            probe.symlink_to(outside, target_is_directory=True)
+            probe.unlink()
+        except (OSError, NotImplementedError):
+            self.skipTest("Symbolic links not supported")
+        real_scan = module._scan_entries
+
+        def swap(folder, root, root_fd, expected):
+            if folder == child:
+                child.rmdir()
+                child.symlink_to(outside, target_is_directory=True)
+            return real_scan(folder, root, root_fd, expected)
+
+        with patch.object(module, "_scan_entries", side_effect=swap):
+            results, errors, skipped = analyze_folder(self.root)
+        self.assertEqual(results[self.root], [0, 0])
+        self.assertEqual(results[child], [0, 0])
+        self.assertTrue(errors)
+        self.assertEqual(skipped, 0)
+
+    def test_directory_replaced_with_regular_directory_before_scan(self):
+        child = self.root / "child"
+        child.mkdir()
+        real_scan = module._scan_entries
+
+        def swap(folder, root, root_fd, expected):
+            if folder == child:
+                child.rename(self.root.parent / "old_child")
+                child.mkdir()
+                (child / "new.txt").write_bytes(b"new")
+            return real_scan(folder, root, root_fd, expected)
+
+        with patch.object(module, "_scan_entries", side_effect=swap):
+            results, errors, _ = analyze_folder(self.root)
+        self.assertEqual(results[self.root], [0, 0])
+        self.assertTrue(errors)
+
+    @unittest.skipUnless(module._supports_fd_scan(), "Requires descriptor-relative scanning")
+    def test_ancestor_replaced_with_link_before_nested_scan(self):
+        child = self.root / "child"
+        nested = child / "nested"
+        nested.mkdir(parents=True)
+        outside = self.root.parent / "outside"
+        (outside / "nested").mkdir(parents=True)
+        (outside / "nested" / "outside.txt").write_bytes(b"outside")
+        real_scan = module._scan_entries
+
+        def swap(folder, root, root_fd, expected):
+            if folder == nested:
+                child.rename(self.root.parent / "old_child")
+                child.symlink_to(outside, target_is_directory=True)
+            return real_scan(folder, root, root_fd, expected)
+
+        with patch.object(module, "_scan_entries", side_effect=swap):
+            results, errors, _ = analyze_folder(self.root)
+        self.assertEqual(results[self.root], [0, 0])
+        self.assertTrue(errors)
+
+    def test_path_only_scan_rechecks_identity(self):
+        child = self.root / "child"
+        child.mkdir()
+        real_scan = module._scan_entries
+
+        def swap(folder, root, root_fd, expected):
+            if folder == child:
+                child.rename(self.root.parent / "old_child")
+                child.mkdir()
+                (child / "new.txt").touch()
+            return real_scan(folder, root, root_fd, expected)
+
+        with patch.object(module, "_supports_fd_scan", return_value=False), patch.object(
+            module, "_scan_entries", side_effect=swap,
+        ):
+            results, errors, _ = analyze_folder(self.root)
+        self.assertEqual(results[self.root], [0, 0])
+        self.assertTrue(errors)
+
+    def test_report_labels_distinguish_real_folders_from_totals(self):
+        (self.root / "TOTAL").mkdir()
+        (self.root / "(files in root)").mkdir()
+        (self.root / "direct").write_bytes(b"123")
+        result = self.run_cli("--csv", self.report)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        labels = {tuple(row[:2]) for row in self.read_csv()[1:]}
+        self.assertEqual(labels, {("DIRECTORY", "TOTAL"),
+                                 ("DIRECTORY", "(files in root)"),
+                                 ("ROOT_FILES", "(files in root)"),
+                                 ("SUMMARY", "TOTAL")})
+        self.assertIn("TYPE", result.stdout)
+        self.assertIn("ROOT_FILES", result.stdout)
+
+    def test_json_report_and_overwrite_guard(self):
+        self.populate()
+        report = self.report.with_suffix(".json")
+        result = self.run_cli("--json", report, "--all")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        data = json.loads(report.read_text(encoding="utf-8"))
+        self.assertEqual(data["schema_version"], 2)
+        self.assertEqual(data["status"], "complete")
+        self.assertEqual(data["total_bytes"], 10)
+        self.assertEqual(data["total_files"], 3)
+        self.assertEqual(data["scan_errors"], 0)
+        self.assertTrue(data["include_nested"])
+        self.assertEqual(len(data["rows"]), 4)
+        self.assertIn({"row_type": "ROOT_FILES", "folder": ".", "size_bytes": 3,
+                       "readable_size": "3 B", "file_count": 1}, data["rows"])
+        original = report.read_bytes()
+        self.assertEqual(self.run_cli("--json", report).returncode, 2)
+        self.assertEqual(report.read_bytes(), original)
+        self.assertEqual(self.run_cli("--json", report, "--force").returncode, 0)
+
+    def test_json_incomplete_scan_metadata(self):
+        report = self.report.with_suffix(".json")
+        args = ["folder-analyzer", str(self.root), "--json", str(report)]
+        with patch.object(sys, "argv", args), patch.object(
+            module, "analyze_folder",
+            return_value=({self.root: [0, 0]}, ["unreadable folder"], 2),
+        ), contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(main(), 1)
+        data = json.loads(report.read_text(encoding="utf-8"))
+        self.assertEqual(data["status"], "incomplete")
+        self.assertEqual(data["scan_errors"], 1)
+        self.assertEqual(data["skipped_links"], 2)
+        self.assertEqual(data["errors"], ["unreadable folder"])
+
+    def test_csv_skipped_links_do_not_mark_scan_incomplete(self):
+        export_csv(self.report, self.root, {self.root: [0, 0]}, [], skipped=3)
+        self.assertEqual(self.read_csv()[-1], ["SUMMARY", "TOTAL", "0", "0 B", "0",
+                                             "complete", "0", "3", "2"])
+
+    @unittest.skipUnless(os.name == "posix", "Requires POSIX byte filenames")
+    def test_json_non_utf8_filename_is_serializable(self):
+        raw = os.fsencode(self.root) + b"/bad_\xff"
+        try:
+            os.mkdir(raw)
+        except OSError as error:
+            self.skipTest(f"Filesystem does not support byte filenames: {error}")
+        report = self.report.with_suffix(".json")
+        result = self.run_cli("--json", report)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        data = json.loads(report.read_text(encoding="utf-8"))
+        self.assertEqual(data["rows"][0]["folder"], r"bad_\udcff")
+
+    def test_json_cannot_be_combined_with_csv(self):
+        result = self.run_cli("--csv", self.report, "--json", self.report.with_suffix(".json"))
+        self.assertEqual(result.returncode, 2)
+        self.assertFalse(self.report.exists())
+
+    def test_json_failed_export_preserves_old_report(self):
+        report = self.report.with_suffix(".json")
+        report.write_text("old report", encoding="utf-8")
+        with patch.object(os, "fsync", side_effect=OSError("disk full")):
+            with self.assertRaisesRegex(OSError, "disk full"):
+                export_json(report, self.root, {self.root: [0, 0]}, [], force=True)
+        self.assertEqual(report.read_text(encoding="utf-8"), "old report")
+        self.assertFalse(list(report.parent.glob(".folder-analyzer-*.tmp")))
+
+    @unittest.skipUnless(os.path.exists("/dev/full"), "Requires /dev/full")
+    def test_output_full_is_reported_without_traceback(self):
+        with open("/dev/full", "wb") as output:
+            result = subprocess.run(
+                [sys.executable, "-m", "pythonutils.folder_analyzer", str(self.root)],
+                stdout=output, stderr=subprocess.PIPE, text=True, timeout=10,
+            )
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn("Output failed", result.stderr)
+        self.assertNotIn("Traceback", result.stderr)
+        self.assertNotIn("Exception ignored", result.stderr)
 
     def test_csv_overwrite_requires_force(self):
         self.report.write_text("existing data", encoding="utf-8")
@@ -214,7 +392,7 @@ class FolderAnalyzerTests(unittest.TestCase):
         self.assertEqual(self.report.read_text(encoding="utf-8"), "existing data")
         result = self.run_cli("--csv", self.report, "--force")
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(self.read_csv()[-1], ["TOTAL", "0", "0 B", "0"])
+        self.assertEqual(self.read_csv()[-1], ["SUMMARY", "TOTAL", "0", "0 B", "0", "complete", "0", "0", "2"])
 
     def test_csv_symlink_is_rejected(self):
         target = self.root.parent / "important.txt"
@@ -247,7 +425,7 @@ class FolderAnalyzerTests(unittest.TestCase):
         result = self.run_cli("--csv", self.report, "--force")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(target.read_text(encoding="utf-8"), "keep me")
-        self.assertEqual(self.read_csv()[-1], ["TOTAL", "0", "0 B", "0"])
+        self.assertEqual(self.read_csv()[-1], ["SUMMARY", "TOTAL", "0", "0 B", "0", "complete", "0", "0", "2"])
         self.assertFalse(os.path.samefile(target, self.report))
 
     @unittest.skipUnless(hasattr(os, "mkfifo"), "Requires a POSIX named pipe")
@@ -388,7 +566,7 @@ class FolderAnalyzerTests(unittest.TestCase):
             (self.root / name).mkdir()
         result = self.run_cli("--csv", self.report)
         self.assertEqual(result.returncode, 0, result.stderr)
-        exported = {row[0] for row in self.read_csv()[1:-1]}
+        exported = {row[1] for row in self.read_csv()[1:-1]}
         self.assertEqual(exported, {"'" + name for name in names})
 
     def test_scan_warning_before_export_failure(self):
@@ -419,7 +597,7 @@ class FolderAnalyzerTests(unittest.TestCase):
                 contextlib.redirect_stderr(io.StringIO()) as stderr:
             self.assertEqual(main(), 1)
         self.assertIn("Totals may be incomplete", stderr.getvalue())
-        self.assertEqual(self.read_csv()[-1][0], "TOTAL")
+        self.assertEqual(self.read_csv()[-1], ["SUMMARY", "TOTAL", "0", "0 B", "0", "incomplete", "1", "0", "2"])
 
 
 if __name__ == "__main__":

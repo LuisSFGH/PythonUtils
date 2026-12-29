@@ -1,11 +1,24 @@
 # PythonUtils
 
-Utility functions library for Python. Works on Windows, Linux and macOS with
-Python 3.9 or later, and has no third-party runtime dependencies.
+Cross-platform Python utilities for filesystem analysis and automation.
+Version 0.2.0 works on Windows, Linux and macOS with Python 3.9 or later,
+and has no third-party runtime dependencies.
 
 | Tool | What it does |
 |---|---|
-| [Folder Analyzer](docs/folder_analyzer.md) | Reports the size and file count of every folder in a directory, with optional CSV export |
+| [Folder Analyzer](docs/folder_analyzer.md) | Reports the size and file count of every folder in a directory, with optional CSV or JSON export |
+
+## What changed in 0.2.0
+
+- Safer directory traversal, including detection of replaced directories.
+- Explicit scan completion status and unambiguous directory and summary rows.
+- Structured JSON reports for automation, alongside CSV schema v2.
+- Clear output-failure messages and atomic report publication.
+
+**CSV compatibility:** version 0.2.0 changes the CSV columns. Consumers of
+the previous four-column format need to update their parsers.
+See the [report format documentation](docs/folder_analyzer.md#report-formats)
+and [changelog](CHANGELOG.md).
 
 ## Install and run
 
@@ -176,7 +189,7 @@ CSV reports you want to keep first.
 | `folder-analyzer` is not recognized or not found | Activate the virtual environment, or use the full path to the command inside `.venv` |
 | `externally-managed-environment` (Linux, macOS) | Create and activate the virtual environment before running `pip install` |
 | `ensurepip is not available` (Debian, Ubuntu) | Run `sudo apt install python3-venv`, then create `.venv` again |
-| `report.csv already exists` | Choose another file name, or add `--force` to overwrite it |
+| `report.csv already exists` | Choose another file name, or add `--force` to replace it |
 
 ## Run the tests
 
