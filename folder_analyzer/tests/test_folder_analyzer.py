@@ -1,0 +1,195 @@
+import contextlib
+import csv
+import io
+import os
+import stat
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
+
+SCRIPT = Path(__file__).resolve().parents[1] / "folder_analyzer.py"
+sys.path.insert(0, str(SCRIPT.parent))
+from folder_analyzer import (
+    analyze_folder, display_results, export_csv, format_size,
+    is_unsafe_directory_reparse_point, main,
+)
+
+
+class FolderAnalyzerTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name).resolve() / "scan"
+        self.root.mkdir()
+        self.report = self.root.parent / "report.csv"
+
+    def populate(self):
+        (self.root / "a" / "nested").mkdir(parents=True)
+        (self.root / "empty").mkdir()
+        (self.root / "direct").write_bytes(b"123")
+        (self.root / "a" / "item").write_bytes(b"12")
+        (self.root / "a" / "nested" / "item").write_bytes(b"12345")
+
+    def run_cli(self, *args, encoding="utf-8"):
+        return subprocess.run(
+            [sys.executable, str(SCRIPT), str(self.root), *map(str, args)],
+            env={**os.environ, "PYTHONIOENCODING": encoding + ":strict"},
+            capture_output=True, encoding=encoding, check=False,
+        )
+
+    def read_csv(self):
+        with self.report.open(encoding="utf-8-sig", newline="") as file:
+            return list(csv.reader(file))
+
+    def test_empty(self):
+        results, errors, skipped = analyze_folder(self.root)
+        self.assertEqual(results, {self.root: [0, 0]})
+        self.assertFalse(errors)
+        self.assertEqual(skipped, 0)
+
+    def test_recursive_totals(self):
+        self.populate()
+        results, errors, skipped = analyze_folder(self.root)
+        self.assertFalse(errors)
+        self.assertEqual(skipped, 0)
+        self.assertEqual(results[self.root], [10, 3])
+        self.assertEqual(results[self.root / "a"], [7, 2])
+        self.assertEqual(results[self.root / "a" / "nested"], [5, 1])
+        self.assertEqual(results[self.root / "empty"], [0, 0])
+
+    def test_display_and_csv(self):
+        self.populate()
+        results, _, _ = analyze_folder(self.root)
+        with contextlib.redirect_stdout(io.StringIO()) as output:
+            rows = display_results(self.root, results)
+            all_rows = display_results(self.root, results, True)
+        self.assertIn("(files in root)", output.getvalue())
+        self.assertEqual(len(rows), 3)
+        self.assertEqual(len(all_rows), 4)
+        self.assertEqual(sum(row[1] for row in rows), 10)
+        self.assertEqual(sum(row[2] for row in rows), 3)
+        export_csv(self.report, self.root, results, rows)
+        entries = self.read_csv()
+        self.assertIn(["(files in root)", "3", "3 B", "1"], entries)
+        self.assertEqual(entries[-1], ["TOTAL", "10", "10 B", "3"])
+
+    def test_zero_length_root_file(self):
+        (self.root / "empty.txt").touch()
+        results, _, _ = analyze_folder(self.root)
+        with contextlib.redirect_stdout(io.StringIO()):
+            rows = display_results(self.root, results)
+        self.assertEqual(rows, [(self.root, 0, 1)])
+
+    def test_format_size(self):
+        for size, label in [
+            (0, "0 B"), (10, "10 B"), (1023, "1,023 B"),
+            (1024, "1.00 KiB"), (1048570, "1,023.99 KiB"),
+            (1048575, "1.00 MiB"), (1048576, "1.00 MiB"),
+            (1024 ** 3 - 1, "1.00 GiB"),
+        ]:
+            with self.subTest(size=size):
+                self.assertEqual(format_size(size), label)
+
+    def test_symbolic_link_cycle(self):
+        self.populate()
+        try:
+            (self.root / "a" / "cycle").symlink_to(self.root, target_is_directory=True)
+        except (OSError, NotImplementedError):
+            self.skipTest("Symbolic links not supported")
+        results, errors, skipped = analyze_folder(self.root)
+        self.assertFalse(errors)
+        self.assertEqual(skipped, 1)
+        self.assertEqual(results[self.root], [10, 3])
+        cli = self.run_cli()
+        self.assertEqual(cli.returncode, 0, cli.stderr)
+        self.assertIn("Skipped 1", cli.stderr)
+        self.assertNotIn("WARNING", cli.stdout)
+
+    def test_reparse_tags(self):
+        # Test Windows metadata classification without requiring Windows.
+        for tag, expected in [
+            (0xA0000003, True),  # Junction / mount point
+            (0xA000000C, True),  # Symbolic link
+            (0x9000001A, False), # Cloud placeholder
+            (0, True),          # Missing tag
+        ]:
+            with self.subTest(tag=tag):
+                info = SimpleNamespace(
+                    st_file_attributes=stat.FILE_ATTRIBUTE_REPARSE_POINT,
+                    st_reparse_tag=tag,
+                )
+                self.assertEqual(is_unsafe_directory_reparse_point(info), expected)
+        self.assertFalse(is_unsafe_directory_reparse_point(SimpleNamespace()))
+
+    def test_redirected_cp1252(self):
+        (self.root / "日本").mkdir()
+        result = self.run_cli("--csv", self.report, encoding="cp1252")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn(r"\u65e5\u672c", result.stdout)
+        self.assertIn("日本", [row[0] for row in self.read_csv()])
+
+    @unittest.skipUnless(os.name == "posix", "Requires POSIX byte filenames")
+    def test_non_utf8_folder_name(self):
+        raw = os.fsencode(self.root) + b"/bad_\xff"
+        try:
+            os.mkdir(raw)
+        except OSError as exc:
+            self.skipTest(f"Filesystem does not support byte filenames: {exc}")
+        result = self.run_cli("--csv", self.report)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn(r"bad_\udcff", result.stdout)
+        entries = self.read_csv()
+        self.assertIn(r"bad_\udcff", [row[0] for row in entries])
+        self.assertEqual(entries[-1][0], "TOTAL")
+
+    def test_csv_overwrite_requires_force(self):
+        self.report.write_text("existing data", encoding="utf-8")
+        result = self.run_cli("--csv", self.report)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("--force", result.stderr)
+        self.assertEqual(self.report.read_text(encoding="utf-8"), "existing data")
+        result = self.run_cli("--csv", self.report, "--force")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.read_csv()[-1], ["TOTAL", "0", "0 B", "0"])
+
+    def test_force_requires_csv(self):
+        result = self.run_cli("--force")
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("--force requires --csv", result.stderr)
+
+    def test_scan_warning_before_export_failure(self):
+        self.report.write_text("existing data", encoding="utf-8")
+        args = [str(SCRIPT), str(self.root), "--csv", str(self.report)]
+        with patch.object(sys, "argv", args), patch(
+            "folder_analyzer.analyze_folder",
+            return_value=({self.root: [0, 0]}, ["unreadable directory"], 0),
+        ), contextlib.redirect_stdout(io.StringIO()) as stdout, \
+                contextlib.redirect_stderr(io.StringIO()) as stderr:
+            with self.assertRaises(SystemExit) as exc:
+                main()
+        self.assertEqual(exc.exception.code, 1)
+        messages = stderr.getvalue()
+        self.assertIn("Totals may be incomplete", messages)
+        self.assertIn("CSV export failed", messages)
+        self.assertLess(messages.index("Totals may be incomplete"),
+                        messages.index("CSV export failed"))
+        self.assertNotIn("WARNING", stdout.getvalue())
+
+    def test_scan_warning_retained_on_successful_export(self):
+        args = [str(SCRIPT), str(self.root), "--csv", str(self.report)]
+        with patch.object(sys, "argv", args), patch(
+            "folder_analyzer.analyze_folder",
+            return_value=({self.root: [0, 0]}, ["unreadable directory"], 0),
+        ), contextlib.redirect_stdout(io.StringIO()), \
+                contextlib.redirect_stderr(io.StringIO()) as stderr:
+            self.assertEqual(main(), 1)
+        self.assertIn("Totals may be incomplete", stderr.getvalue())
+        self.assertEqual(self.read_csv()[-1][0], "TOTAL")
+
+
+if __name__ == "__main__":
+    unittest.main()
