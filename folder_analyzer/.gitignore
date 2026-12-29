@@ -1,0 +1,12 @@
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+.coverage
+*.csv
+!examples/sample_report.csv
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
