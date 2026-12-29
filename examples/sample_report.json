@@ -1,0 +1,28 @@
+{
+  "schema_version": 2,
+  "root": "/example",
+  "status": "complete",
+  "total_bytes": 1078984704,
+  "total_files": 70,
+  "total_subfolders": 2,
+  "scan_errors": 0,
+  "skipped_links": 0,
+  "errors": [],
+  "include_nested": false,
+  "rows": [
+    {
+      "row_type": "DIRECTORY",
+      "folder": "Database Backups",
+      "size_bytes": 1073741824,
+      "readable_size": "1.00 GiB",
+      "file_count": 20
+    },
+    {
+      "row_type": "DIRECTORY",
+      "folder": "Documents",
+      "size_bytes": 5242880,
+      "readable_size": "5.00 MiB",
+      "file_count": 50
+    }
+  ]
+}
