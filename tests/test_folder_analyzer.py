@@ -11,9 +11,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
-SCRIPT = Path(__file__).resolve().parents[1] / "folder_analyzer.py"
-sys.path.insert(0, str(SCRIPT.parent))
-from folder_analyzer import (
+from pythonutils.folder_analyzer import (
     analyze_folder, display_results, export_csv, format_size,
     is_unsafe_directory_reparse_point, main,
 )
@@ -36,7 +34,7 @@ class FolderAnalyzerTests(unittest.TestCase):
 
     def run_cli(self, *args, encoding="utf-8"):
         return subprocess.run(
-            [sys.executable, str(SCRIPT), str(self.root), *map(str, args)],
+            [sys.executable, "-m", "pythonutils.folder_analyzer", str(self.root), *map(str, args)],
             env={**os.environ, "PYTHONIOENCODING": encoding + ":strict"},
             capture_output=True, encoding=encoding, check=False,
         )
@@ -149,8 +147,9 @@ class FolderAnalyzerTests(unittest.TestCase):
     def test_csv_overwrite_requires_force(self):
         self.report.write_text("existing data", encoding="utf-8")
         result = self.run_cli("--csv", self.report)
-        self.assertEqual(result.returncode, 1)
+        self.assertEqual(result.returncode, 2)
         self.assertIn("--force", result.stderr)
+        self.assertNotIn("Analyzing", result.stdout)
         self.assertEqual(self.report.read_text(encoding="utf-8"), "existing data")
         result = self.run_cli("--csv", self.report, "--force")
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -161,11 +160,36 @@ class FolderAnalyzerTests(unittest.TestCase):
         self.assertEqual(result.returncode, 2)
         self.assertIn("--force requires --csv", result.stderr)
 
-    def test_scan_warning_before_export_failure(self):
-        self.report.write_text("existing data", encoding="utf-8")
-        args = [str(SCRIPT), str(self.root), "--csv", str(self.report)]
+    def test_csv_created_during_scan_is_not_overwritten(self):
+        def scan(root):
+            self.report.write_text("existing data", encoding="utf-8")
+            return {self.root: [0, 0]}, [], 0
+
+        args = ["folder-analyzer", str(self.root), "--csv", str(self.report)]
         with patch.object(sys, "argv", args), patch(
-            "folder_analyzer.analyze_folder",
+            "pythonutils.folder_analyzer.analyze_folder", side_effect=scan,
+        ), contextlib.redirect_stdout(io.StringIO()), \
+                contextlib.redirect_stderr(io.StringIO()) as stderr:
+            with self.assertRaises(SystemExit) as exc:
+                main()
+        self.assertEqual(exc.exception.code, 1)
+        self.assertIn("--force", stderr.getvalue())
+        self.assertEqual(self.report.read_text(encoding="utf-8"), "existing data")
+
+    def test_csv_formula_protection(self):
+        names = ["=cmd", "+cmd", "-cmd", "@cmd"]
+        for name in names:
+            (self.root / name).mkdir()
+        result = self.run_cli("--csv", self.report)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        exported = {row[0] for row in self.read_csv()[1:-1]}
+        self.assertEqual(exported, {"'" + name for name in names})
+
+    def test_scan_warning_before_export_failure(self):
+        missing = self.root.parent / "missing" / "report.csv"
+        args = ["folder-analyzer", str(self.root), "--csv", str(missing)]
+        with patch.object(sys, "argv", args), patch(
+            "pythonutils.folder_analyzer.analyze_folder",
             return_value=({self.root: [0, 0]}, ["unreadable directory"], 0),
         ), contextlib.redirect_stdout(io.StringIO()) as stdout, \
                 contextlib.redirect_stderr(io.StringIO()) as stderr:
@@ -180,9 +204,9 @@ class FolderAnalyzerTests(unittest.TestCase):
         self.assertNotIn("WARNING", stdout.getvalue())
 
     def test_scan_warning_retained_on_successful_export(self):
-        args = [str(SCRIPT), str(self.root), "--csv", str(self.report)]
+        args = ["folder-analyzer", str(self.root), "--csv", str(self.report)]
         with patch.object(sys, "argv", args), patch(
-            "folder_analyzer.analyze_folder",
+            "pythonutils.folder_analyzer.analyze_folder",
             return_value=({self.root: [0, 0]}, ["unreadable directory"], 0),
         ), contextlib.redirect_stdout(io.StringIO()), \
                 contextlib.redirect_stderr(io.StringIO()) as stderr:
