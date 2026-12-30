@@ -1,6 +1,8 @@
+import base64
 import contextlib
 import csv
 import io
+from importlib import metadata
 import json
 import os
 import stat
@@ -49,6 +51,125 @@ class FolderAnalyzerTests(unittest.TestCase):
         results, errors, skipped = analyze_folder(self.root)
         self.assertEqual(results, {self.root: [0, 0]})
         self.assertFalse(errors)
+        self.assertEqual(skipped, 0)
+
+    def test_version_without_folder(self):
+        result = subprocess.run(
+            [sys.executable, "-m", "pythonutils.folder_analyzer", "--version"],
+            capture_output=True, text=True, check=False, timeout=10,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.strip(), "PythonUtils 0.2.1")
+        self.assertFalse(result.stderr)
+
+    def test_package_version_matches_installed_metadata(self):
+        # CI installs the project. A source-only PYTHONPATH run can omit
+        # distribution metadata; verify it when the package is installed.
+        try:
+            version = metadata.version("pythonutils")
+        except metadata.PackageNotFoundError:
+            self.skipTest("Distribution metadata not installed")
+        from pythonutils import __version__
+        self.assertEqual(version, __version__)
+
+    def test_cli_root_replaced_with_regular_directory_after_validation(self):
+        original_scan = module._analyze_resolved_folder
+
+        def replace_root(root, expected):
+            self.root.rename(self.root.parent / "original")
+            self.root.mkdir()
+            (self.root / "unrelated.txt").write_bytes(b"x" * 4000)
+            return original_scan(root, expected)
+
+        report = self.report.with_suffix(".json")
+        args = ["folder-analyzer", str(self.root), "--json", str(report)]
+        with patch.object(sys, "argv", args), patch.object(
+            module, "_analyze_resolved_folder", side_effect=replace_root,
+        ), contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(main(), 1)
+        data = json.loads(report.read_text(encoding="utf-8"))
+        self.assertEqual(data["root"], str(self.root))
+        self.assertEqual(data["total_bytes"], 0)
+        self.assertEqual(data["total_files"], 0)
+        self.assertEqual(data["status"], "incomplete")
+        self.assertGreater(data["scan_errors"], 0)
+
+    def test_cli_root_replaced_with_symlink_after_validation(self):
+        outside = self.root.parent / "outside"
+        outside.mkdir()
+        (outside / "unrelated.txt").write_bytes(b"x" * 4000)
+        probe = self.root.parent / "probe"
+        try:
+            probe.symlink_to(outside, target_is_directory=True)
+            probe.unlink()
+        except (OSError, NotImplementedError):
+            self.skipTest("Symbolic links not supported")
+        original_scan = module._analyze_resolved_folder
+
+        def replace_root(root, expected):
+            self.root.rename(self.root.parent / "original")
+            self.root.symlink_to(outside, target_is_directory=True)
+            return original_scan(root, expected)
+
+        report = self.report.with_suffix(".json")
+        args = ["folder-analyzer", str(self.root), "--json", str(report)]
+        with patch.object(sys, "argv", args), patch.object(
+            module, "_analyze_resolved_folder", side_effect=replace_root,
+        ), contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(main(), 1)
+        data = json.loads(report.read_text(encoding="utf-8"))
+        self.assertEqual(data["root"], str(self.root))
+        self.assertEqual(data["total_bytes"], 0)
+        self.assertEqual(data["total_files"], 0)
+        self.assertEqual(data["status"], "incomplete")
+        self.assertGreater(data["scan_errors"], 0)
+        self.assertFalse(data["rows"])
+
+    def test_public_api_does_not_reresolve_prepared_root(self):
+        original_scan = module._analyze_resolved_folder
+
+        def replace_root(root, expected):
+            self.root.rename(self.root.parent / "original")
+            self.root.mkdir()
+            (self.root / "other.txt").write_bytes(b"other")
+            return original_scan(root, expected)
+
+        with patch.object(module, "_analyze_resolved_folder", side_effect=replace_root):
+            results, errors, skipped = analyze_folder(self.root)
+        self.assertEqual(results, {self.root: [0, 0]})
+        self.assertTrue(errors)
+        self.assertEqual(skipped, 0)
+
+    def test_user_selected_root_symlink_still_resolves(self):
+        alias = self.root.parent / "alias"
+        try:
+            alias.symlink_to(self.root, target_is_directory=True)
+        except (OSError, NotImplementedError):
+            self.skipTest("Symbolic links not supported")
+        (self.root / "direct.txt").write_bytes(b"abc")
+        results, errors, skipped = analyze_folder(alias)
+        self.assertEqual(results, {self.root: [3, 1]})
+        self.assertFalse(errors)
+        self.assertEqual(skipped, 0)
+
+    @unittest.skipUnless(module._supports_fd_scan(), "Descriptor-relative scanning")
+    def test_root_identity_rechecked_after_scan(self):
+        original_entries = module._scan_entries
+
+        @contextlib.contextmanager
+        def replace_after_scan(folder, root, root_fd, expected):
+            with original_entries(folder, root, root_fd, expected) as entries:
+                yield entries
+            if folder == self.root:
+                self.root.rename(self.root.parent / "original")
+                self.root.mkdir()
+                (self.root / "unrelated.txt").write_bytes(b"x" * 4000)
+
+        (self.root / "original.txt").write_bytes(b"abc")
+        with patch.object(module, "_scan_entries", side_effect=replace_after_scan):
+            results, errors, skipped = analyze_folder(self.root)
+        self.assertEqual(results[self.root], [3, 1])
+        self.assertTrue(errors)
         self.assertEqual(skipped, 0)
 
     def test_invalid_root_raises(self):
@@ -135,8 +256,8 @@ class FolderAnalyzerTests(unittest.TestCase):
         self.assertEqual(sum(row[2] for row in rows), 3)
         export_csv(self.report, self.root, results, rows)
         entries = self.read_csv()
-        self.assertIn(["ROOT_FILES", "(files in root)", "3", "3 B", "1", "", "", "", "2"], entries)
-        self.assertEqual(entries[-1], ["SUMMARY", "TOTAL", "10", "10 B", "3", "complete", "0", "0", "2"])
+        self.assertIn(["ROOT_FILES", "(files in root)", "3", "3 B", "1", "", "", "", "2", "path:Lg=="], entries)
+        self.assertEqual(entries[-1], ["SUMMARY", "TOTAL", "10", "10 B", "3", "complete", "0", "0", "2", ""])
 
     def test_zero_length_root_file(self):
         (self.root / "empty.txt").touch()
@@ -318,7 +439,7 @@ class FolderAnalyzerTests(unittest.TestCase):
         self.assertEqual(data["scan_errors"], 0)
         self.assertTrue(data["include_nested"])
         self.assertEqual(len(data["rows"]), 4)
-        self.assertIn({"row_type": "ROOT_FILES", "folder": ".", "size_bytes": 3,
+        self.assertIn({"row_type": "ROOT_FILES", "folder": ".", "path_id": "path:Lg==", "size_bytes": 3,
                        "readable_size": "3 B", "file_count": 1}, data["rows"])
         original = report.read_bytes()
         self.assertEqual(self.run_cli("--json", report).returncode, 2)
@@ -329,7 +450,7 @@ class FolderAnalyzerTests(unittest.TestCase):
         report = self.report.with_suffix(".json")
         args = ["folder-analyzer", str(self.root), "--json", str(report)]
         with patch.object(sys, "argv", args), patch.object(
-            module, "analyze_folder",
+            module, "_analyze_resolved_folder",
             return_value=({self.root: [0, 0]}, ["unreadable folder"], 2),
         ), contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
             self.assertEqual(main(), 1)
@@ -342,7 +463,7 @@ class FolderAnalyzerTests(unittest.TestCase):
     def test_csv_skipped_links_do_not_mark_scan_incomplete(self):
         export_csv(self.report, self.root, {self.root: [0, 0]}, [], skipped=3)
         self.assertEqual(self.read_csv()[-1], ["SUMMARY", "TOTAL", "0", "0 B", "0",
-                                             "complete", "0", "3", "2"])
+                                             "complete", "0", "3", "2", ""])
 
     @unittest.skipUnless(os.name == "posix", "Requires POSIX byte filenames")
     def test_json_non_utf8_filename_is_serializable(self):
@@ -392,7 +513,7 @@ class FolderAnalyzerTests(unittest.TestCase):
         self.assertEqual(self.report.read_text(encoding="utf-8"), "existing data")
         result = self.run_cli("--csv", self.report, "--force")
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(self.read_csv()[-1], ["SUMMARY", "TOTAL", "0", "0 B", "0", "complete", "0", "0", "2"])
+        self.assertEqual(self.read_csv()[-1], ["SUMMARY", "TOTAL", "0", "0 B", "0", "complete", "0", "0", "2", ""])
 
     def test_csv_symlink_is_rejected(self):
         target = self.root.parent / "important.txt"
@@ -425,7 +546,7 @@ class FolderAnalyzerTests(unittest.TestCase):
         result = self.run_cli("--csv", self.report, "--force")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(target.read_text(encoding="utf-8"), "keep me")
-        self.assertEqual(self.read_csv()[-1], ["SUMMARY", "TOTAL", "0", "0 B", "0", "complete", "0", "0", "2"])
+        self.assertEqual(self.read_csv()[-1], ["SUMMARY", "TOTAL", "0", "0 B", "0", "complete", "0", "0", "2", ""])
         self.assertFalse(os.path.samefile(target, self.report))
 
     @unittest.skipUnless(hasattr(os, "mkfifo"), "Requires a POSIX named pipe")
@@ -545,13 +666,13 @@ class FolderAnalyzerTests(unittest.TestCase):
         self.assertIn("--force requires --csv", result.stderr)
 
     def test_csv_created_during_scan_is_not_overwritten(self):
-        def scan(root):
+        def scan(root, expected_root):
             self.report.write_text("existing data", encoding="utf-8")
             return {self.root: [0, 0]}, [], 0
 
         args = ["folder-analyzer", str(self.root), "--csv", str(self.report)]
         with patch.object(sys, "argv", args), patch(
-            "pythonutils.folder_analyzer.analyze_folder", side_effect=scan,
+            "pythonutils.folder_analyzer._analyze_resolved_folder", side_effect=scan,
         ), contextlib.redirect_stdout(io.StringIO()), \
                 contextlib.redirect_stderr(io.StringIO()) as stderr:
             with self.assertRaises(SystemExit) as exc:
@@ -559,6 +680,65 @@ class FolderAnalyzerTests(unittest.TestCase):
         self.assertEqual(exc.exception.code, 1)
         self.assertIn("--force", stderr.getvalue())
         self.assertEqual(self.report.read_text(encoding="utf-8"), "existing data")
+
+    def decode_path_id(self, value):
+        self.assertTrue(value.startswith("path:"))
+        return base64.urlsafe_b64decode(value[5:]).decode("utf-8", "surrogatepass")
+
+    def test_csv_formula_escaped_labels_have_distinct_path_ids(self):
+        names = {"=safe-name", "'=safe-name"}
+        for name in names:
+            (self.root / name).mkdir()
+        result = self.run_cli("--csv", self.report)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        with self.report.open(encoding="utf-8-sig", newline="") as file:
+            rows = list(csv.DictReader(file))
+        self.assertEqual(rows[-1]["Path ID"], "")
+        self.assertEqual({row["Folder"] for row in rows[:-1]}, {"'=safe-name"})
+        self.assertEqual({self.decode_path_id(row["Path ID"]) for row in rows[:-1]}, names)
+        self.assertEqual(len({row["Path ID"] for row in rows[:-1]}), 2)
+
+    @unittest.skipUnless(os.name == "posix", "Requires POSIX byte filenames")
+    def test_escaped_byte_labels_have_lossless_ids_in_both_formats(self):
+        raw_name = b"bad_\xff"
+        raw = os.fsencode(self.root) + b"/" + raw_name
+        try:
+            os.mkdir(raw)
+        except OSError as error:
+            self.skipTest(f"Filesystem does not support byte filenames: {error}")
+        literal = r"bad_\udcff"
+        (self.root / literal).mkdir()
+        expected = {raw_name, os.fsencode(literal)}
+        result = self.run_cli("--csv", self.report)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        with self.report.open(encoding="utf-8-sig", newline="") as file:
+            csv_rows = list(csv.DictReader(file))[:-1]
+        self.assertEqual({row["Folder"] for row in csv_rows}, {literal})
+        self.assertEqual({os.fsencode(self.decode_path_id(row["Path ID"])) for row in csv_rows}, expected)
+        report = self.report.with_suffix(".json")
+        result = self.run_cli("--json", report)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        data = json.loads(report.read_text(encoding="utf-8"))
+        self.assertEqual({row["folder"] for row in data["rows"]}, {literal})
+        self.assertEqual({os.fsencode(self.decode_path_id(row["path_id"])) for row in data["rows"]}, expected)
+        self.assertEqual(self.decode_path_id(data["root_path_id"]), str(self.root))
+        self.assertEqual({row["Path ID"] for row in csv_rows},
+                         {row["path_id"] for row in data["rows"]})
+
+    def test_path_ids_preserve_unicode_and_native_relative_paths(self):
+        self.populate()
+        (self.root / "日本").mkdir()
+        json_report = self.report.with_suffix(".json")
+        self.assertEqual(self.run_cli("--all", "--csv", self.report).returncode, 0)
+        self.assertEqual(self.run_cli("--all", "--json", json_report).returncode, 0)
+        with self.report.open(encoding="utf-8-sig", newline="") as file:
+            csv_rows = list(csv.DictReader(file))[:-1]
+        data = json.loads(json_report.read_text(encoding="utf-8"))
+        expected = {".", "a", str(Path("a") / "nested"), "empty", "日本"}
+        self.assertEqual({self.decode_path_id(row["Path ID"]) for row in csv_rows}, expected)
+        self.assertEqual({self.decode_path_id(row["path_id"]) for row in data["rows"]}, expected)
+        self.assertEqual({row["Path ID"] for row in csv_rows},
+                         {row["path_id"] for row in data["rows"]})
 
     def test_csv_formula_protection(self):
         names = ["=cmd", "+cmd", "-cmd", "@cmd"]
@@ -572,7 +752,7 @@ class FolderAnalyzerTests(unittest.TestCase):
     def test_scan_warning_before_export_failure(self):
         args = ["folder-analyzer", str(self.root), "--csv", str(self.report)]
         with patch.object(sys, "argv", args), patch(
-            "pythonutils.folder_analyzer.analyze_folder",
+            "pythonutils.folder_analyzer._analyze_resolved_folder",
             return_value=({self.root: [0, 0]}, ["unreadable directory"], 0),
         ), patch(
             "pythonutils.folder_analyzer.export_csv", side_effect=OSError("disk full"),
@@ -591,13 +771,13 @@ class FolderAnalyzerTests(unittest.TestCase):
     def test_scan_warning_retained_on_successful_export(self):
         args = ["folder-analyzer", str(self.root), "--csv", str(self.report)]
         with patch.object(sys, "argv", args), patch(
-            "pythonutils.folder_analyzer.analyze_folder",
+            "pythonutils.folder_analyzer._analyze_resolved_folder",
             return_value=({self.root: [0, 0]}, ["unreadable directory"], 0),
         ), contextlib.redirect_stdout(io.StringIO()), \
                 contextlib.redirect_stderr(io.StringIO()) as stderr:
             self.assertEqual(main(), 1)
         self.assertIn("Totals may be incomplete", stderr.getvalue())
-        self.assertEqual(self.read_csv()[-1], ["SUMMARY", "TOTAL", "0", "0 B", "0", "incomplete", "1", "0", "2"])
+        self.assertEqual(self.read_csv()[-1], ["SUMMARY", "TOTAL", "0", "0 B", "0", "incomplete", "1", "0", "2", ""])
 
 
 if __name__ == "__main__":

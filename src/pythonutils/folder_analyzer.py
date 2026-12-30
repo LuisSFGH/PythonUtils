@@ -1,5 +1,6 @@
 """Analyze directory sizes and recursive file counts."""
 import argparse
+import base64
 from contextlib import contextmanager
 import csv
 import errno
@@ -9,6 +10,8 @@ import stat
 import sys
 import tempfile
 from pathlib import Path
+
+from pythonutils import __version__
 
 # Characters that can move the cursor, add lines, or reorder terminal text.
 _CONTROL_CODES = (
@@ -51,15 +54,21 @@ def is_unsafe_directory_reparse_point(info):
     return not tag or bool(tag & 0x20000000)
 
 
-def resolve_root(root):
-    """Resolve an explicitly selected scan directory, with clean path errors."""
+def _prepare_root(root):
+    """Resolve the selected root once and capture its non-following identity."""
     try:
         root = Path(root).expanduser().resolve()
-        if root.is_dir():
-            return root
+        info = root.lstat()
+        expected = _identity(info)
+        _verify_directory(info, expected, root)
+        return root, expected
     except (OSError, RuntimeError, ValueError) as error:
         raise NotADirectoryError(errno.ENOTDIR, str(error), str(root)) from error
-    raise NotADirectoryError(errno.ENOTDIR, "Not a directory", str(root))
+
+
+def resolve_root(root):
+    """Resolve an explicitly selected scan directory, with clean path errors."""
+    return _prepare_root(root)[0]
 
 
 def _supports_fd_scan():
@@ -114,18 +123,22 @@ def analyze_folder(root):
 
     Raise NotADirectoryError if root is missing, invalid, or is not a directory.
     """
-    root = resolve_root(root)
+    root, expected = _prepare_root(root)
+    return _analyze_resolved_folder(root, expected)
+
+
+def _analyze_resolved_folder(root, expected_root):
+    """Scan only the previously resolved and identified root."""
     results = {root: [0, 0]}
     errors = []
     skipped = 0
     root_fd = None
     try:
-        root_info = root.lstat()
-        _verify_directory(root_info, _identity(root_info), root)
+        _verify_directory(root.lstat(), expected_root, root)
         if _supports_fd_scan():
             root_fd = os.open(root, _directory_flags())
-            _verify_directory(os.fstat(root_fd), _identity(root_info), root)
-        pending = [(root, _identity(root_info))]
+            _verify_directory(os.fstat(root_fd), expected_root, root)
+        pending = [(root, expected_root)]
         while pending:
             folder, expected = pending.pop()
             # Commit entries only after the directory's scan and final
@@ -163,6 +176,9 @@ def analyze_folder(root):
                     pending.append((subfolder, identity))
             except OSError as error:
                 errors.append(f"{folder}: {error}")
+        # If the original root was renamed/replaced after opening, report the
+        # change even when descriptor-based traversal stayed on the old inode.
+        _verify_directory(root.lstat(), expected_root, root)
     except OSError as error:
         errors.append(f"{root}: {error}")
     finally:
@@ -292,7 +308,7 @@ def _atomic_report(filename, force, option, encoding):
 REPORT_SCHEMA_VERSION = 2
 CSV_HEADER = [
     "Row Type", "Folder", "Size in Bytes", "Readable Size", "Total Files",
-    "Scan Status", "Scan Errors", "Skipped Links", "Schema Version",
+    "Scan Status", "Scan Errors", "Skipped Links", "Schema Version", "Path ID",
 ]
 
 
@@ -302,6 +318,12 @@ def _row_type(folder, root):
 
 def _scan_status(errors):
     return "incomplete" if errors else "complete"
+
+
+def _path_id(path):
+    """Encode a native path string losslessly, separately from display labels."""
+    raw = str(path).encode("utf-8", "surrogatepass")
+    return "path:" + base64.urlsafe_b64encode(raw).decode("ascii")
 
 
 def _csv_text(text):
@@ -317,10 +339,11 @@ def export_csv(filename, root, results, rows, force=False, errors=(), skipped=0)
         for folder, size, count in rows:
             relative = _csv_text(report_label(folder, root))
             writer.writerow([_row_type(folder, root), relative, size,
-                             format_size(size), count, "", "", "", REPORT_SCHEMA_VERSION])
+                             format_size(size), count, "", "", "", REPORT_SCHEMA_VERSION,
+                             _path_id(folder.relative_to(root))])
         size, count = results[root]
         writer.writerow(["SUMMARY", "TOTAL", size, format_size(size), count,
-                         _scan_status(errors), len(errors), skipped, REPORT_SCHEMA_VERSION])
+                         _scan_status(errors), len(errors), skipped, REPORT_SCHEMA_VERSION, ""])
 
 
 def _json_text(text):
@@ -336,6 +359,7 @@ def export_json(filename, root, results, rows, force=False, errors=(), skipped=0
     report = {
         "schema_version": REPORT_SCHEMA_VERSION,
         "root": _json_text(root),
+        "root_path_id": _path_id(root),
         "status": _scan_status(errors),
         "total_bytes": size,
         "total_files": count,
@@ -347,6 +371,7 @@ def export_json(filename, root, results, rows, force=False, errors=(), skipped=0
         "rows": [
             {"row_type": _row_type(folder, root),
              "folder": _json_text(folder.relative_to(root)),
+             "path_id": _path_id(folder.relative_to(root)),
              "size_bytes": size, "readable_size": format_size(size),
              "file_count": count}
             for folder, size, count in rows
@@ -371,6 +396,7 @@ def csv_path_problem(filename, force=False, option="--csv"):
 def main():
     """Run the command-line tool and return its exit code."""
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--version", action="version", version=f"PythonUtils {__version__}")
     parser.add_argument("folder", help="Directory to analyze")
     parser.add_argument("--all", action="store_true", help="Show nested folders")
     formats = parser.add_mutually_exclusive_group()
@@ -425,7 +451,7 @@ def main():
 def run(parser, args):
     """Validate arguments, scan, and report. Return the exit code."""
     try:
-        root = resolve_root(args.folder)
+        root, expected_root = _prepare_root(args.folder)
     except NotADirectoryError as error:
         parser.error(f"Invalid directory: {console_text(error)}")
     # Fail before a long scan; export_csv still guards against later creation.
@@ -437,11 +463,9 @@ def run(parser, args):
             parser.error(console_text(problem))
     print(f"Analyzing {console_text(root)}...")
     try:
-        results, errors, skipped = analyze_folder(root)
+        results, errors, skipped = _analyze_resolved_folder(root, expected_root)
     except NotADirectoryError as error:
         parser.exit(1, f"Scan failed: {console_text(error)}\n")
-    # analyze_folder resolves its own root; use the actual result key.
-    root = next(iter(results))
     rows = display_results(root, results, args.all)
 
     if skipped:

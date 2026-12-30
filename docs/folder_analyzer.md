@@ -10,6 +10,7 @@ that contains spaces.
 
 ```text
 folder-analyzer FOLDER [--all] [--csv FILENAME | --json FILENAME] [--force]
+folder-analyzer --version
 ```
 
 | Option | What it does |
@@ -20,6 +21,7 @@ folder-analyzer FOLDER [--all] [--csv FILENAME | --json FILENAME] [--force]
 | `--json FILENAME` | Also save a structured JSON report (schema v2) |
 | `--force` | Allow the selected report format to replace an existing regular file |
 | `--help` | Show help |
+| `--version` | Print the installed PythonUtils version and exit |
 
 | Task | Windows | Linux and macOS |
 |---|---|---|
@@ -36,7 +38,9 @@ You can also run it as a module: `python -m pythonutils.folder_analyzer FOLDER`.
 Choose at most one of `--csv` and `--json` per invocation.
 Version 0.2.0 introduces a new CSV schema; consumers of the old four-column
 CSV must update their parsers. See [sample CSV](../examples/sample_report.csv)
-and [sample JSON](../examples/sample_report.json).
+and [sample JSON](../examples/sample_report.json). Version 0.2.1 extends schema
+v2 with path identifiers. Exact-column or strict JSON schema consumers must
+accept the new fields.
 
 ### CSV schema v2
 
@@ -51,6 +55,7 @@ and [sample JSON](../examples/sample_report.json).
 | Scan Errors | Number of scan errors on the summary row |
 | Skipped Links | Number of intentionally skipped links/reparse points on the summary row |
 | Schema Version | `2` |
+| Path ID | Reversible identifier for the relative native path; blank on SUMMARY |
 
 Use Row Type rather than the Folder label to identify summary rows. For
 example, a real folder named TOTAL is still a DIRECTORY. Metadata is on the
@@ -64,7 +69,33 @@ file totals, subfolder count, number of scan errors and skipped links, error
 messages, whether nested rows were requested, and typed rows with numeric
 counts. ROOT_FILES uses the relative path `.`. JSON totals are top-level
 fields rather than an extra row. JSON strings preserve normal Unicode and
-represent non-UTF-8 filesystem bytes using literal backslash escapes.
+represent non-UTF-8 filesystem bytes using literal backslash escapes. The
+top-level `root_path_id` encodes the absolute selected root; each row has a
+`path_id` encoding its native relative path.
+
+### Path identifiers
+
+Readable labels can collide after encoding or CSV formula protection. Use
+`Path ID` (CSV) or `path_id` (JSON) for unique path identification within a
+report. The ROOT_FILES identifier represents `.`; the CSV SUMMARY identifier
+is empty. IDs use native path separators and are not stable across operating
+systems or different scan roots. They identify paths, not file identities.
+
+Each nonempty ID consists of the prefix `path:` followed by URL-safe Base64
+of the UTF-8 path encoded with surrogatepass. Decode it as follows:
+
+```python
+import base64
+
+token = row["path_id"]  # use row["Path ID"] for CSV
+if not token.startswith("path:"):
+    raise ValueError("Invalid path identifier")
+native_path = base64.urlsafe_b64decode(token[5:]).decode("utf-8", "surrogatepass")
+```
+
+On POSIX, use `os.fsencode(native_path)` to recover original filesystem bytes.
+Treat decoded paths as untrusted input, especially when processing reports
+from other machines.
 
 A complete report means no scan errors were detected, not that all links were
 followed or that the filesystem was unchanged. An incomplete report is still
@@ -125,6 +156,10 @@ for folder, (size, count) in results.items():
   reparse tags are skipped conservatively.
 - Cloud placeholder folders are not deliberately skipped, but access can still
   fail.
+- A user-selected root, including an explicitly selected symbolic link, is
+  resolved once. The scanner checks the resolved directory identity before
+  traversal and again after scanning. A detected replacement marks the
+  report incomplete.
 - Inaccessible or changed files or directories may cause incomplete statistics.
   This is a live scan, not a point-in-time snapshot.
 - On platforms supporting descriptor-relative opens (including Linux and

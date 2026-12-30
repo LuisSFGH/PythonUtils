@@ -5,7 +5,7 @@ utility, Folder Analyzer, helps administrators and data engineers understand
 directory contents, track logical file sizes, and export results for scripts
 and reporting workflows.
 
-Current package version: **0.2.0**. See [GitHub Releases](https://github.com/LuisSFGH/PythonUtils/releases) for published versions.
+Current package version: **0.2.1**. See [GitHub Releases](https://github.com/LuisSFGH/PythonUtils/releases) for published versions.
 
 ## Available utilities
 
@@ -26,6 +26,7 @@ Current package version: **0.2.0**. See [GitHub Releases](https://github.com/Lui
 - Existing report files are protected from accidental replacement unless
   `--force` is explicitly supplied.
 - Unicode filename support with escaped output for unrepresentable characters.
+- Reversible path IDs in CSV and JSON for unambiguous automation.
 
 Use Folder Analyzer for capacity inventory, backup directory size checks,
 filesystem housekeeping and automated storage reporting. It measures logical
@@ -38,6 +39,19 @@ file sizes, not physical disk space or backup integrity.
 - Git if installing from the repository.
 - No third-party runtime dependencies. Installation from source requires the
   build tooling specified in `pyproject.toml`.
+
+## What changed in 0.2.1
+
+- Resolve the selected scan root once and verify its identity before traversal
+  and after scanning; report detected replacements as incomplete.
+- Add reversible path identifiers to CSV and JSON, even when readable folder
+  labels collide after escaping or spreadsheet formula protection.
+- Add `folder-analyzer --version` and regression tests for both fixes.
+
+**Compatibility:** schema version remains 2. CSV appends the `Path ID` column;
+JSON adds `root_path_id` and row-level `path_id`. Consumers that require an exact
+number of columns or reject unknown keys must update their parsers. See
+[report formats](docs/folder_analyzer.md#report-formats).
 
 ## What changed in 0.2.0
 
@@ -195,6 +209,7 @@ access to those files, so turn it off again if you no longer need it.
 
 ```text
 folder-analyzer FOLDER [--all] [--csv FILENAME | --json FILENAME] [--force]
+folder-analyzer --version
 ```
 
 | Argument | Description |
@@ -205,6 +220,7 @@ folder-analyzer FOLDER [--all] [--csv FILENAME | --json FILENAME] [--force]
 | `--json FILENAME` | Save a structured JSON report (schema v2) |
 | `--force` | Replace an existing regular report file; requires `--csv` or `--json` |
 | `--help` | Display command-line help |
+| `--version` | Display the installed PythonUtils version and exit |
 
 CSV and JSON exports are mutually exclusive for a single invocation.
 The normal console report is displayed even when a file export is requested.
@@ -288,7 +304,9 @@ rows. The `ROOT_FILES` row represents files directly in the selected root;
 `DIRECTORY` identifies a subfolder.
 
 See [report formats](docs/folder_analyzer.md#report-formats) for the full schema,
-encoding details and CSV v2 compatibility information.
+encoding details and CSV v2 compatibility information. Use the reversible
+`Path ID` or `path_id` for directory identification within each report instead
+of the readable folder label.
 
 ## Automation readiness
 
@@ -399,6 +417,7 @@ scripts without scraping console text.
   files are counted per directory entry.
 - Symbolic links and unsafe directory reparse points are skipped. A scan may
   be incomplete due to inaccessible or changed entries.
+- The selected root is resolved once and checked for identity changes.
 - This is a live scan, not a point-in-time filesystem snapshot. Descriptor-
   relative traversal is used where available; path-based checks are not an
   atomic security boundary against hostile concurrent filesystem changes.
@@ -466,6 +485,8 @@ reinstalling, then run the tests from the PythonUtils folder:
 .venv/bin/python -m pip install -e .
 .venv/bin/python -m unittest discover -v
 ```
+
+Verify the installed version with `folder-analyzer --version`.
 
 GitHub Actions runs the tests on Windows and Linux with Python 3.9 and 3.13,
 and macOS with Python 3.13, for each pull request and push to `main`.
