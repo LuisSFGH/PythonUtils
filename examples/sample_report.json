@@ -15,14 +15,17 @@
       "folder": "Database Backups",
       "size_bytes": 1073741824,
       "readable_size": "1.00 GiB",
-      "file_count": 20
+      "file_count": 20,
+      "path_id": "path:RGF0YWJhc2UgQmFja3Vwcw=="
     },
     {
       "row_type": "DIRECTORY",
       "folder": "Documents",
       "size_bytes": 5242880,
       "readable_size": "5.00 MiB",
-      "file_count": 50
+      "file_count": 50,
+      "path_id": "path:RG9jdW1lbnRz"
     }
-  ]
+  ],
+  "root_path_id": "path:L2V4YW1wbGU="
 }

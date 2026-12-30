@@ -1,5 +1,27 @@
 # Changelog
 
+## 0.2.1
+
+### Added
+
+- `--version` displays the installed PythonUtils version.
+- Reversible relative path IDs in CSV and JSON, with an absolute root ID in JSON.
+- Regression tests for root replacement, filename collisions and version metadata.
+
+### Fixed
+
+- Resolve the selected scan root only once and validate its identity before
+  traversal and after scanning, rather than silently scanning a replacement root.
+- Distinguish actual paths whose readable labels collide after escaping or CSV
+  formula protection.
+
+### Compatibility
+
+- Schema v2 is retained with additive fields: CSV appends `Path ID`; JSON adds
+  `root_path_id` and row-level `path_id`. Strict consumers must accommodate them.
+- Python 3.9+ and zero third-party runtime dependencies remain unchanged.
+- A live scan is not a security sandbox or snapshot.
+
 ## 0.2.0
 
 ### Added
